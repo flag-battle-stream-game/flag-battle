@@ -21,7 +21,9 @@
 //   engine.setSoundEnabled(bool)
 //   engine.shrinkArena()
 //   engine.newRound()                          resets the whole tournament
-//   engine.applyVoteBoost(code, boostFactor, durationMs)
+//   engine.applyVoteBoost(code, boostFactor, durationMs)  timed gate protection
+//   engine.setVoteTally(tally)  vote tally -> gate protection (+ halo)
+//   engine.getSnapshot()        state for the Host; events: gameEvent
 //   engine.on(event, cb) / engine.off(event, cb)
 //
 // Events emitted (all payloads are plain objects, safe to setState with):
@@ -133,8 +135,16 @@ export class FlagBattleEngine extends EventEmitter {
     this.ambienceStarted = false;
     this.lastThumpTime = 0;
 
-    // ---- Vote-boost (temporary speed/resilience multiplier for a code) ----
-    this._voteBoosts = new Map(); // code -> { factor, until }
+    // ---- Vote influence ----
+    // Votes never make a flag faster (speed is bad: leaving through the gate
+    // eliminates it). Instead they give "gate protection": a probability that
+    // the flag is deflected the next time it reaches the exit gate.
+    this._voteBoosts = new Map(); // code -> { protection, until } (timed, e.g. Super Chat)
+    this._voteTally = {}; // code -> weighted votes (from the server)
+    this._sparks = []; // short-lived impact particles
+    this._milestonesFired = new Set();
+    this.tournamentId = 1;
+    this._tournamentStamp = Date.now().toString(36);
 
     this._sprites = new Map(); // code -> { img, canvas, ready }
     this._timerInterval = null;
@@ -187,6 +197,7 @@ export class FlagBattleEngine extends EventEmitter {
   }
 
   newRound() {
+    this.tournamentId++;
     this.stageIndex = 0;
     this.stagePool = this.countryCodes.slice();
     this.qualifiedThisStage = [];
@@ -197,14 +208,52 @@ export class FlagBattleEngine extends EventEmitter {
     this._spawnFlags();
   }
 
-  // Temporarily multiplies a flag's speed (and, via the multiplier applied
-  // in the wall-bounce reflection, its effective "resilience") for
-  // durationMs. Intended hook for YouTube-chat vote influence: call this
-  // periodically with whichever alive country currently has the most votes.
-  // Kept intentionally simple — exact balance is left for later tuning.
+  // Temporary gate protection for a code (kept for backwards compatibility:
+  // boostFactor 1.4 -> 36 % chance to be deflected at the gate).
   applyVoteBoost(countryCode, boostFactor = 1.4, durationMs = 5000) {
     const until = Date.now() + durationMs;
-    this._voteBoosts.set(countryCode, { factor: boostFactor, until });
+    const protection = Math.min(0.85, Math.max(0, (boostFactor - 1) * 0.9));
+    const prev = this._voteBoosts.get(countryCode);
+    if (prev && prev.until > Date.now() && prev.protection > protection) return;
+    this._voteBoosts.set(countryCode, { protection, until });
+  }
+
+  // Full vote tally from the server: { [code]: weightedVotes }.
+  setVoteTally(tally) {
+    this._voteTally = tally && typeof tally === 'object' ? tally : {};
+  }
+
+  // Probability (0..0.7) that a flag is deflected at the gate. Logarithmic, so
+  // one Super Chat can't make a flag unbeatable: 1 vote ~12 %, 10 ~41 %, 50+ ~70 %.
+  _protectionFor(code) {
+    const votes = Number(this._voteTally[code]) || 0;
+    let p = Math.min(0.7, 0.12 * Math.log2(1 + votes));
+    const b = this._voteBoosts.get(code);
+    if (b) {
+      if (Date.now() > b.until) this._voteBoosts.delete(code);
+      else p = Math.max(p, b.protection);
+    }
+    return Math.min(0.7, p);
+  }
+
+  // Everything the Host needs to know about the game right now.
+  getSnapshot() {
+    const stage = this.currentStage();
+    return {
+      tournamentKey: `${this._tournamentStamp}-${this.tournamentId}`,
+      round: this.roundNumber,
+      stageIndex: this.stageIndex,
+      stageLabel: stage.label,
+      stageTarget: stage.target,
+      pool: this.stagePool.slice(),
+      qualified: this.qualifiedThisStage.slice(),
+      alive: this.flags.filter((f) => f.alive).map((f) => f.code),
+      aliveCount: this.flags.filter((f) => f.alive).length,
+    };
+  }
+
+  _gameEvent(evt) {
+    this.emit('gameEvent', evt);
   }
 
   // ================= Sound (ported from the prototype) =================
@@ -405,6 +454,7 @@ export class FlagBattleEngine extends EventEmitter {
 
     this.roundNumber++;
     this.roundStartTime = Date.now();
+    this._milestonesFired = new Set();
     this._emitHud();
     this._emitQualifiedList();
     this.emit('winner', { show: false });
@@ -476,6 +526,7 @@ export class FlagBattleEngine extends EventEmitter {
     this._emitQualifiedList();
     this.stagePool = this.stagePool.filter((c) => c !== survivor.code);
     this._emitHud();
+    this._gameEvent({ type: 'qualified', code: survivor.code, count: this.qualifiedThisStage.length, target: stage.target });
 
     if (this.qualifiedThisStage.length < stage.target) {
       setTimeout(() => {
@@ -485,6 +536,8 @@ export class FlagBattleEngine extends EventEmitter {
       }, 3200);
     } else if (stage.target === 1) {
       const championName = this.countryNames[survivor.code] || survivor.code;
+      this._gameEvent({ type: 'champion', code: survivor.code });
+      this._spawnChampionShow();
       setTimeout(() => {
         this.emit('winner', { show: false });
         this._showStageAnnouncement('CHAMPION!', championName);
@@ -492,6 +545,7 @@ export class FlagBattleEngine extends EventEmitter {
       }, 800);
       setTimeout(() => this._speakChampion(championName), 1600);
       setTimeout(() => {
+        this.tournamentId++;
         this.stageIndex = 0;
         this.stagePool = this.countryCodes.slice();
         this.qualifiedThisStage = [];
@@ -511,6 +565,12 @@ export class FlagBattleEngine extends EventEmitter {
       }, 800);
       setTimeout(() => {
         this.stageIndex++;
+        this._gameEvent({
+          type: 'stage',
+          stageIndex: this.stageIndex,
+          stageLabel: STAGES[this.stageIndex].label,
+          pool: this.qualifiedThisStage.slice(),
+        });
         this.stagePool = this.qualifiedThisStage.slice();
         this.qualifiedThisStage = [];
         this.qualifiedDisplayList = [];
@@ -607,6 +667,8 @@ export class FlagBattleEngine extends EventEmitter {
     if (!f.alive) return;
     f.alive = false;
     this._playWhoosh();
+    this._spawnSparks(f.x, f.y, 22, 'rgba(255,120,90,1)', 5);
+    this._checkMilestone();
     const dx = f.x - this.CENTER.x;
     const dy = f.y - this.CENTER.y;
     const startAngle = Math.atan2(dy, dx);
@@ -623,6 +685,18 @@ export class FlagBattleEngine extends EventEmitter {
       duration: 650,
     });
     this._emitHud();
+  }
+
+  _checkMilestone() {
+    const aliveFlags = this.flags.filter((f) => f.alive);
+    const n = aliveFlags.length;
+    if (![10, 5, 3, 2].includes(n) || this.flags.length <= n) return;
+    // In the huge early stages every mini-battle passes through 10/5/3/2 —
+    // only call out the moments that matter.
+    if ((n >= 5 && this.stageIndex < 3) || this.stageIndex < 2) return;
+    if (this._milestonesFired.has(n)) return;
+    this._milestonesFired.add(n);
+    this._gameEvent({ type: 'milestone', n, codes: n <= 3 ? aliveFlags.map((f) => f.code) : [] });
   }
 
   _updateFlyingEliminations() {
@@ -687,6 +761,13 @@ export class FlagBattleEngine extends EventEmitter {
       }, i * 320);
     }
   }
+  _spawnChampionShow() {
+    for (let i = 0; i < 16; i++) {
+      setTimeout(() => {
+        this._spawnBurst(rand(this.STAGE_W * 0.1, this.STAGE_W * 0.9), rand(this.STAGE_H * 0.1, this.STAGE_H * 0.6));
+      }, 600 + i * 260);
+    }
+  }
   _updateFireworks() {
     for (let i = this.fireworks.length - 1; i >= 0; i--) {
       const p = this.fireworks[i];
@@ -710,16 +791,6 @@ export class FlagBattleEngine extends EventEmitter {
   }
 
   // ================= Physics step =================
-
-  _activeBoostFor(code) {
-    const b = this._voteBoosts.get(code);
-    if (!b) return 1;
-    if (Date.now() > b.until) {
-      this._voteBoosts.delete(code);
-      return 1;
-    }
-    return b.factor;
-  }
 
   _step() {
     this.GATES[0].angle = norm(this.GATES[0].angle + this.GATE_SPIN);
@@ -771,15 +842,26 @@ export class FlagBattleEngine extends EventEmitter {
       const dy = f.y - this.CENTER.y;
       const dist = Math.hypot(dx, dy);
       const limit = this.ARENA_RADIUS - f.r;
-      if (dist <= limit) return;
+      if (dist <= limit) {
+        f._gateDecision = undefined; // back inside: next approach rolls again
+        return;
+      }
 
       const posAngle = Math.atan2(dy, dx);
       const blocked = angleDiff(posAngle, this.BLOCKER.angle) < this.BLOCKER.half;
       const inGate = !blocked && this.GATES.some((g) => angleDiff(posAngle, g.angle) < g.half);
 
       if (inGate) {
-        if (dist > this.ARENA_RADIUS + f.r * 1.4) this._eliminate(f);
-        return;
+        // Roll once per approach: protected flags are deflected like a wall.
+        if (f._gateDecision === undefined) {
+          f._gateDecision = Math.random() < this._protectionFor(f.code) ? 'bounce' : 'pass';
+          if (f._gateDecision === 'bounce') this._spawnSparks(f.x, f.y, 14, 'rgba(255,215,90,1)', 4);
+        }
+        if (f._gateDecision === 'pass') {
+          if (dist > this.ARENA_RADIUS + f.r * 1.4) this._eliminate(f);
+          return;
+        }
+        // 'bounce' falls through to the reflection below.
       }
 
       const nx = dx / dist;
@@ -788,22 +870,21 @@ export class FlagBattleEngine extends EventEmitter {
       f.x -= nx * overshoot;
       f.y -= ny * overshoot;
       const vDotN = f.vx * nx + f.vy * ny;
-      const boost = this._activeBoostFor(f.code);
-      // Vote boost slightly increases how much speed a flag keeps on a
-      // wall bounce (its "resilience"), on top of the elastic reflection.
-      f.vx -= 2 * vDotN * nx * boost;
-      f.vy -= 2 * vDotN * ny * boost;
-      if (Math.abs(vDotN) > 1) this._playThump();
+      // Plain elastic reflection — votes must never change a flag's speed.
+      f.vx -= 2 * vDotN * nx;
+      f.vy -= 2 * vDotN * ny;
+      if (Math.abs(vDotN) > 1) {
+        this._playThump();
+        if (Math.abs(vDotN) > 4 && this._sparks.length < 150) this._spawnSparks(f.x - nx * f.r, f.y - ny * f.r, 3, 'rgba(240,235,216,1)', 2.5);
+      }
     });
 
     // Safety net — nudge up to a randomized target so slow flags don't all
-    // clump at exactly the same speed. Vote-boosted flags get a higher
-    // floor too, giving them a visible edge while the boost lasts.
+    // clump at exactly the same speed.
     const MIN_SPEED = 1.2;
     alive.forEach((f) => {
-      const boost = this._activeBoostFor(f.code);
       const speed = Math.hypot(f.vx, f.vy);
-      const minSpeed = MIN_SPEED * boost;
+      const minSpeed = MIN_SPEED;
       if (speed < minSpeed) {
         const dir = speed > 0.0001 ? Math.atan2(f.vy, f.vx) : rand(0, Math.PI * 2);
         const target = rand(minSpeed, minSpeed * 3.5);
@@ -855,10 +936,60 @@ export class FlagBattleEngine extends EventEmitter {
     ctx.clearRect(0, 0, this.STAGE_W, this.STAGE_H);
     this._drawArena();
     this.flags.forEach((f) => {
-      if (f.alive) this._drawFlagShape(f);
+      if (!f.alive) return;
+      const prot = this._protectionFor(f.code);
+      if (prot > 0.05) this._drawHalo(f, prot);
+      this._drawFlagShape(f);
     });
+    this._renderSparks();
     this._renderFlyingEliminations();
     this._renderFireworks();
+  }
+
+  // Golden halo = this flag has crowd support (stronger glow = better odds).
+  _drawHalo(f, prot) {
+    const ctx = this.ctx;
+    const pulse = 0.75 + 0.25 * Math.sin(performance.now() / 260 + f.x);
+    ctx.save();
+    ctx.globalAlpha = Math.min(0.9, 0.25 + prot) * pulse;
+    ctx.strokeStyle = '#ffd24a';
+    ctx.shadowColor = '#ffd24a';
+    ctx.shadowBlur = 8 + prot * 18;
+    ctx.lineWidth = 1.5 + prot * 3;
+    ctx.beginPath();
+    ctx.arc(f.x, f.y, f.r * 1.45, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  _spawnSparks(x, y, n, color, speed) {
+    for (let i = 0; i < n && this._sparks.length < 150; i++) {
+      const a = rand(0, Math.PI * 2);
+      const v = rand(speed * 0.3, speed);
+      this._sparks.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, life: 1, color });
+    }
+  }
+
+  _renderSparks() {
+    const ctx = this.ctx;
+    for (let i = this._sparks.length - 1; i >= 0; i--) {
+      const p = this._sparks[i];
+      p.x += p.vx;
+      p.y += p.vy;
+      p.vx *= 0.94;
+      p.vy *= 0.94;
+      p.life -= 0.05;
+      if (p.life <= 0) {
+        this._sparks.splice(i, 1);
+        continue;
+      }
+      ctx.globalAlpha = p.life;
+      ctx.fillStyle = p.color;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 2.2 * p.life + 0.6, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
   }
 
   _computeArenaRadius(w, h) {

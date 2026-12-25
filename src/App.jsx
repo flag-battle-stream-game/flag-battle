@@ -1,6 +1,7 @@
 import React, { useState, useCallback } from 'react';
 import { useEngine } from './hooks/useEngine.js';
 import { useYoutubeChat } from './hooks/useYoutubeChat.js';
+import { useGameSync } from './hooks/useGameSync.js';
 import { COUNTRIES } from './data/countries.js';
 import Header from './components/Header.jsx';
 import QualifiedPanel from './components/QualifiedPanel.jsx';
@@ -10,6 +11,8 @@ import ProgressBar from './components/ProgressBar.jsx';
 import EliminatedBar from './components/EliminatedBar.jsx';
 import Footer from './components/Footer.jsx';
 import ChatOverlay from './components/ChatOverlay.jsx';
+import HostBanner from './components/HostBanner.jsx';
+import FanPanel from './components/FanPanel.jsx';
 
 export default function App() {
   const {
@@ -26,33 +29,22 @@ export default function App() {
 
   const [chatMessages, setChatMessages] = useState([]);
 
-  // Simple, clearly-scoped vote -> gameplay hook: every time the tally
-  // updates, boost whichever country currently has the most votes. If that
-  // country isn't among the flags still alive in the current mini-battle,
-  // applyVoteBoost is a harmless no-op (the engine only reads a code's
-  // boost for flags that are actually in play). Exact game-balance tuning
-  // (factor, duration, decay curve) is intentionally left for later.
-  const handleVoteTally = useCallback(
+  const [hostEvents, setHostEvents] = useState([]);
+
+  // The server owns the vote tally; the engine turns it into gate protection.
+  const handleVotes = useCallback(
     (tally) => {
-      let bestCode = null;
-      let bestCount = 0;
-      Object.entries(tally).forEach(([code, count]) => {
-        if (count > bestCount) {
-          bestCount = count;
-          bestCode = code;
-        }
-      });
-      if (bestCode) {
-        controls.applyVoteBoost(bestCode, 1.4, 5000);
-      }
+      engineRef.current?.setVoteTally(tally);
     },
-    [controls]
+    [engineRef]
   );
 
   useYoutubeChat({
     onMessage: (msg) => setChatMessages((prev) => [...prev.slice(-49), msg]),
-    onVoteTally: handleVoteTally,
+    onHost: (evt) => setHostEvents((prev) => [...prev.slice(-19), evt]),
+    onVotes: handleVotes,
   });
+  useGameSync(engineRef);
 
   return (
     <div className="stadium-backdrop flex flex-col h-full relative">
@@ -83,6 +75,8 @@ export default function App() {
       <Footer />
 
       <ChatOverlay messages={chatMessages} />
+      <FanPanel engineRef={engineRef} />
+      <HostBanner events={hostEvents} soundEnabled={controls.soundEnabled} engineRef={engineRef} />
     </div>
   );
 }

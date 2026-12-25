@@ -1,8 +1,10 @@
-node_modules
-dist
 .env
-.env.local
 .env.*.local
-server/node_modules
+.env.local
+dist
+node_modules
 public/flags
+server/data
+server/node_modules
 token-github.txt
+vite.config.js.timestamp-*

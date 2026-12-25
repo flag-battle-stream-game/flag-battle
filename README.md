@@ -108,3 +108,20 @@ into an RTMP stream. That setup (systemd services, ffmpeg pipeline, restart
 policy, the BFF running alongside as its own service) is **not built yet**
 — it's the deliberate next phase after this app is finished and tested
 locally.
+
+## The Host (MC)
+
+The Host greets viewers, answers questions, runs a champion-prediction game and comments on the action.
+It shows on screen (lower third + voice) and, if OAuth is configured, also posts in YouTube chat.
+
+Chat commands: `!vote <country>`, `!pick <country>` (open until ROUND OF 32 ends), `!odds <country>`, `!votes`, `!top`, `!me`, `!status`, `!rules`, `!help`, `@host <question>` / `!ask <question>`.
+Right pick = 100 pts, a pick that reaches the final = 20 pts. State lives in `server/data/` (git-ignored; stores viewer display names and channel ids locally).
+
+Votes give a flag "gate protection" (a chance to be deflected at the exit, shown as a golden halo). They never change a flag's speed.
+
+### YouTube quota (important for 24/7)
+The Data API gives 10,000 units/day; reading chat costs 5 units per poll, so the server paces polling to stay within ~75 % of the budget (about one poll every ~50 s over a full day). For lower latency, request a quota extension from Google or use `liveChat/messages.streamList`. Posting a chat message costs 20 units and is capped by `HOST_CHAT_MAX_PER_DAY`. Posting is untested against the live API.
+
+Headless Chromium for the future VPS stream needs `--autoplay-policy=no-user-gesture-required` for sound.
+
+Offline test of the Host: `node server/test-host.mjs`.
